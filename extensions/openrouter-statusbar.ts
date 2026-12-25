@@ -140,6 +140,12 @@ export default function (pi: ExtensionAPI) {
 	let creditsFetchedAt = 0;
 	let creditsInFlight = false;
 
+	// --- OpenRouter free-model daily requests -------------------------------
+	let freeMessagesRemaining: number | null = null;
+	let freeMessagesFetchedAt = 0;
+	let freeMessagesInFlight = false;
+	const FREE_MESSAGES_TTL_MS = 60_000;
+
 	function getApiKey(): string | undefined {
 		if (process.env.OPENROUTER_API_KEY) return process.env.OPENROUTER_API_KEY;
 		// zero-config fallback: pi's auth store (~/.pi/agent/auth.json)
@@ -185,6 +191,38 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	async function refreshFreeMessages(): Promise<void> {
+		const key = getApiKey();
+		if (!key || freeMessagesInFlight) return;
+		if (Date.now() - freeMessagesFetchedAt < FREE_MESSAGES_TTL_MS) return;
+		freeMessagesInFlight = true;
+		try {
+			const res = await fetch("https://openrouter.ai/api/v1/key", {
+				headers: { Authorization: `Bearer ${key}` },
+			});
+			if (res.ok) {
+				const json = (await res.json()) as {
+					data?: {
+						free_model_daily_requests?: { used?: number; limit?: number; remaining?: number };
+					};
+				};
+				const d = json?.data;
+				if (d?.free_model_daily_requests) {
+					const frd = d.free_model_daily_requests;
+					if (frd.remaining !== undefined) {
+						freeMessagesRemaining = frd.remaining;
+					} else if (frd.limit !== undefined && frd.used !== undefined) {
+						freeMessagesRemaining = frd.limit - frd.used;
+					}
+				}
+			}
+		} catch {
+			// network hiccup: keep the last value and retry next cycle
+		} finally {
+			freeMessagesInFlight = false;
+		}
+	}
+
 	// --- session cost (current branch) ---------------------------------------
 	function sessionCost(ctx: ExtensionContext): number {
 		let cost = 0;
@@ -207,8 +245,14 @@ export default function (pi: ExtensionAPI) {
 
 			const timer = setInterval(() => {
 				refreshCredits().then(() => tui.requestRender());
+				if (ctx.model?.id === "openrouter/free") {
+					refreshFreeMessages().then(() => tui.requestRender());
+				}
 			}, CREDITS_TTL_MS);
 			refreshCredits().then(() => tui.requestRender());
+			if (ctx.model?.id === "openrouter/free") {
+				refreshFreeMessages().then(() => tui.requestRender());
+			}
 
 			return {
 				dispose() {
@@ -249,10 +293,15 @@ export default function (pi: ExtensionAPI) {
 						segments.push(p.dim(contextBar(null)));
 					}
 
-					const remaining = remainingCredits;
-					segments.push(
-						p.dim(`$${fmtMoney(sessionCost(ctx))}/${remaining !== null ? `$${fmtMoney(remaining)}` : "$?"}`),
-					);
+					if (ctx.model?.id === "openrouter/free") {
+						const freeLeft = freeMessagesRemaining;
+						segments.push(p.dim(freeLeft !== null ? `${freeLeft} free msgs left` : "free msgs ?"));
+					} else {
+						const remaining = remainingCredits;
+						segments.push(
+							p.dim(`$${fmtMoney(sessionCost(ctx))}/${remaining !== null ? `$${fmtMoney(remaining)}` : "$?"}`),
+						);
+					}
 
 					const right = segments.join(sep);
 					const pad = " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right)));
@@ -271,7 +320,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", async () => {
 		requestRender?.();
 	});
-	pi.on("model_select", async () => {
+	pi.on("model_select", async (_event, ctx) => {
+		if (ctx.model?.id === "openrouter/free") {
+			freeMessagesFetchedAt = 0; // force refresh for the newly selected free model
+			await refreshFreeMessages();
+		}
 		requestRender?.();
 	});
 	pi.on("thinking_level_select", async () => {
@@ -281,6 +334,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_end", async () => {
 		creditsFetchedAt = 0; // force refresh: usage changed server-side
 		await refreshCredits();
+		freeMessagesFetchedAt = 0; // free daily requests changed server-side
+		await refreshFreeMessages();
 		requestRender?.();
 	});
 
